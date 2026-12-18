@@ -1,5 +1,5 @@
-//! A subrecord a record type does not know (an NPC_ with a FILL, as tools and test fixtures
-//! write) fails the record by default, and is stepped over with `Reader::lenient`.
+//! A subrecord a record type does not know (an NPC_ with a FILL, as a test fixture has)
+//! fails the record by default, and is stepped over with `Reader::lenient`.
 
 use bytes_io::Reader;
 use esp::{Npc, TES3Object};

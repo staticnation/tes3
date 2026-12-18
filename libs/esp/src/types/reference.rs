@@ -25,6 +25,9 @@ pub struct Reference {
     pub trap: Option<String>,
     pub soul: Option<String>,
     pub blocked: Option<u8>,
+    /// "Initially disabled" in the Construction Set: the reference starts the game disabled.
+    /// Stored as a `ZNAM` subrecord whose presence alone carries it (the CS writes one byte, 0).
+    pub disabled: Option<bool>,
     pub deleted: Option<bool>,
 }
 
@@ -86,6 +89,12 @@ impl Load for Reference {
                 }
                 b"TNAM" => {
                     this.trap = Some(stream.load()?);
+                }
+                b"ZNAM" => {
+                    // Its presence is the state; the byte the CS writes (0) carries nothing.
+                    let size: u32 = stream.load()?;
+                    stream.skip(size)?;
+                    this.disabled = Some(true);
                 }
                 b"DATA" => {
                     stream.expect(24u32)?;
@@ -202,6 +211,12 @@ impl Save for Reference {
             stream.save(b"TNAM")?;
             stream.save(value)?;
         }
+        // ZNAM
+        if self.disabled() {
+            stream.save(b"ZNAM")?;
+            stream.save(&1u32)?;
+            stream.save(&0u8)?;
+        }
         // DELE
         if self.deleted.is_some() {
             stream.save(b"DELE")?;
@@ -221,6 +236,10 @@ impl Save for Reference {
 impl Reference {
     pub const fn deleted(&self) -> bool {
         matches!(self.deleted, Some(true))
+    }
+
+    pub const fn disabled(&self) -> bool {
+        matches!(self.disabled, Some(true))
     }
 
     pub const fn persistent(&self) -> bool {
