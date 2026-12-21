@@ -16,6 +16,42 @@ pub struct Header {
     pub description: FixedString<256>,
     pub num_objects: u32,
     pub masters: Vec<(String, u64)>,
+    /// The save-game subrecords (`GMDT`, `SCRD`, `SCRS`) of a Morrowind save (`.ess`); `None`
+    /// for a plugin. See `SAVES.md`.
+    pub save: Option<SaveHeader>,
+}
+
+/// What a save's `TES3` record carries beyond a plugin's.
+///
+/// The game data of the moment it was saved, and its screenshot. Each part is optional, and written in the order the game does
+/// (`GMDT`, `SCRD`, `SCRS`).
+#[esp_meta]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SaveHeader {
+    pub game: Option<SaveGameData>,
+    /// `SCRD`: 20 bytes in the game's saves, their meaning unknown; kept as they are.
+    pub screenshot_data: Option<Vec<u8>>,
+    /// `SCRS`: the screenshot's pixels (65,536 bytes in the game's saves), kept as raw bytes.
+    pub screenshot: Option<Vec<u8>>,
+}
+
+/// `GMDT`, 124 bytes: the game data of the moment of the save.
+///
+/// Sources agree on the layout: six floats, a 64-byte cell name, a float, a
+/// 32-byte player name. They differ on what the floats are: the Enchanted Editor template
+/// names the first three current health, maximum health and the hour, and the last one the
+/// day; Humphrey's text calls the last one (and the three before the cell) unknown.
+#[esp_meta]
+#[derive(LoadSave, Clone, Debug, Default, PartialEq)]
+pub struct SaveGameData {
+    pub current_health: f32,
+    pub maximum_health: f32,
+    pub game_hour: f32,
+    pub unknown_floats: [f32; 3],
+    pub cell: FixedString<64>,
+    /// The template's "Day"; unverified. The days passed are also in the `DaysPassed` global.
+    pub day: f32,
+    pub player_name: FixedString<32>,
 }
 
 impl Load for Header {
@@ -42,6 +78,18 @@ impl Load for Header {
                     let master_size = stream.load()?;
                     //
                     this.masters.push((master_name, master_size));
+                }
+                b"GMDT" => {
+                    stream.expect(124u32)?;
+                    this.save.get_or_insert_with(default).game = Some(stream.load()?);
+                }
+                b"SCRD" => {
+                    let size: u32 = stream.load()?;
+                    this.save.get_or_insert_with(default).screenshot_data = Some(stream.load_bytes(size as usize)?);
+                }
+                b"SCRS" => {
+                    let size: u32 = stream.load()?;
+                    this.save.get_or_insert_with(default).screenshot = Some(stream.load_bytes(size as usize)?);
                 }
                 _ => {
                     stream.unexpected_tag(this.tag_str(), &tag)?;
@@ -73,6 +121,20 @@ impl Save for Header {
             stream.save(b"DATA")?;
             stream.save(&8u32)?;
             stream.save(master_size)?;
+        }
+        if let Some(save) = &self.save {
+            if let Some(game) = &save.game {
+                stream.save(b"GMDT")?;
+                stream.save(&124u32)?;
+                stream.save(game)?;
+            }
+            for (tag, bytes) in [(b"SCRD", &save.screenshot_data), (b"SCRS", &save.screenshot)] {
+                if let Some(bytes) = bytes {
+                    stream.save(tag)?;
+                    stream.save_as::<u32>(bytes.len())?;
+                    stream.save_bytes(bytes)?;
+                }
+            }
         }
         Ok(())
     }
