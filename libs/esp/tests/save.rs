@@ -4,7 +4,7 @@
 
 use esp::GlobalValue;
 use esp::TES3Object;
-use esp::save::{PLAYER_FLAG_BOUNTY_SUSPENDED, SaveFile, SaveRecord};
+use esp::save::{Owner, PLAYER_FLAG_BOUNTY_SUSPENDED, SaveFile, SaveRecord, Stat};
 
 fn sub(tag: [u8; 4], data: &[u8]) -> Vec<u8> {
     [&tag[..], &u32::try_from(data.len()).unwrap().to_le_bytes(), data].concat()
@@ -139,7 +139,7 @@ fn globals_journal_quests_kills_and_cell_changes_are_read() {
     assert_eq!(save.to_bytes().unwrap(), bytes);
 
     let days = save.global("dayspassed").expect("GLOB");
-    assert_eq!(days.value, GlobalValue::Short(12));
+    assert_eq!(days.value(), GlobalValue::Short(12));
 
     assert!(save.journal().unwrap().text.starts_with("<FONT>Day 12"));
 
@@ -271,6 +271,191 @@ fn a_plugin_header_has_no_save_fields() {
     assert!(header.save.is_none());
 }
 
+/// Every record of `bytes` is modeled and written back as it was.
+fn modeled(bytes: &[u8]) -> SaveFile {
+    let save = SaveFile::from_bytes(bytes).unwrap();
+    assert_eq!(save.raw_records().count(), 0, "a record stayed raw");
+    assert_eq!(save.to_bytes().unwrap(), bytes);
+    save
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn a_short_global_holding_no_whole_number_keeps_its_bytes() {
+    let bytes = record(
+        *b"GLOB",
+        &[sub(*b"NAME", b"Stronghold\0"), sub(*b"FNAM", b"s"), sub(*b"FLTV", b"you ")].concat(),
+    );
+    let save = modeled(&bytes);
+    assert_eq!(save.global("stronghold").unwrap().bytes, *b"you ");
+}
+
+#[test]
+fn a_journal_in_a_zero_padded_buffer_keeps_its_size() {
+    let mut name = b"<FONT>Day 1<BR>\n\0".to_vec();
+    name.resize(1024, 0);
+    let save = modeled(&record(*b"JOUR", &sub(*b"NAME", &name)));
+    assert_eq!(save.journal().unwrap().text, "<FONT>Day 1<BR>\n");
+}
+
+#[test]
+fn a_reference_past_master_255_has_an_eight_byte_frmr() {
+    let bytes = record(
+        *b"CELL",
+        &[
+            sub(*b"NAME", b"Caldera\0"),
+            sub(*b"DATA", &[0; 12]),
+            sub(*b"FRMR", &words(&[470, 496])),
+            sub(*b"NAME", b"rat\0"),
+            sub(*b"FRMR", &0x0200_0009u32.to_le_bytes()),
+            sub(*b"NAME", b"rat\0"),
+        ]
+        .concat(),
+    );
+    let save = modeled(&bytes);
+    let refs = &save.cells().next().unwrap().references;
+    assert_eq!((refs[0].master_index(), refs[0].index()), (470, 496));
+    assert_eq!((refs[1].master_index(), refs[1].index()), (2, 9));
+}
+
+#[test]
+fn actors_and_containers_have_inventories() {
+    let item = |count: i32, id: &str| sub(*b"NPCO", &[count.to_le_bytes().to_vec(), fixed(id, 32)].concat());
+    let npc = record(
+        *b"NPCC",
+        &[
+            sub(*b"NAME", b"PlayerSaveGame\0"),
+            sub(*b"NPDT", &[50, 0, 0, 0, 0, 0, 0, 0]),
+            sub(*b"AI_W", &[0; 14]),
+            item(1, "iron dagger"),
+            sub(*b"XIDX", &[0; 4]),
+            sub(*b"SCRI", b"daggerScript\0"),
+            sub(*b"XCHG", &floats(&[20.0])),
+            sub(*b"XHLT", &words(&[400])),
+            item(-5, "Gold_001"),
+            sub(*b"WIDX", &words(&[0, 0])),
+        ]
+        .concat(),
+    );
+    let creature = record(
+        *b"CREC",
+        &[
+            sub(*b"NAME", b"guar\0"),
+            sub(*b"INDX", &words(&[3])),
+            sub(*b"XSCL", &floats(&[1.5])),
+        ]
+        .concat(),
+    );
+    let container = record(
+        *b"CNTC",
+        &[sub(*b"NAME", b"crate\0"), sub(*b"INDX", &[0; 4]), item(2, "iron arrow")].concat(),
+    );
+    let save = modeled(&[npc, creature, container].concat());
+    let player = save.player_changes().unwrap();
+    assert_eq!(player.items.len(), 2);
+    let dagger = player.equipped_items().next().unwrap();
+    assert_eq!(
+        (dagger.id().as_str(), dagger.health(), dagger.charge()),
+        ("iron dagger", Some(400), Some(20.0))
+    );
+    assert_eq!(dagger.script().as_deref(), Some("daggerScript"));
+    assert_eq!((player.items[1].id().as_str(), player.items[1].count), ("Gold_001", -5));
+    assert_eq!(save.creatures().next().unwrap().index(), Some(3));
+    assert_eq!(save.containers().next().unwrap().items[0].count, 2);
+}
+
+#[test]
+fn the_player_reference_has_position_statistics_and_skills() {
+    let mut acdt = vec![0u8; 264];
+    acdt[40..48].copy_from_slice(&floats(&[30.0, 40.0]));
+    acdt[136..144].copy_from_slice(&floats(&[45.0, 50.0]));
+    let mut skills = vec![0u32; 54];
+    skills[52..].copy_from_slice(&[7, 5]);
+    let bytes = record(
+        *b"REFR",
+        &[
+            sub(*b"FRMR", &words(&[7])),
+            sub(*b"NAME", b"PlayerSaveGame\0"),
+            sub(*b"ACDT", &acdt),
+            sub(*b"CHRD", &words(&skills)),
+            sub(*b"DATA", &floats(&[1.0, 2.0, 3.0, 0.0, 0.0, 1.5])),
+        ]
+        .concat(),
+    );
+    let save = modeled(&bytes);
+    let player = save.player_reference().unwrap();
+    assert_eq!(player.position_rotation(), Some([1.0, 2.0, 3.0, 0.0, 0.0, 1.5]));
+    assert_eq!(
+        player.health(),
+        Some(Stat {
+            current: 30.0,
+            base: 40.0
+        })
+    );
+    assert_eq!(
+        player.attributes().unwrap()[7],
+        Stat {
+            current: 45.0,
+            base: 50.0
+        }
+    );
+    assert_eq!(player.skills().unwrap()[26], Stat { current: 7, base: 5 });
+}
+
+#[test]
+fn spells_stolen_items_game_and_map_are_read() {
+    let mut spdt = vec![0u8; 160];
+    spdt[4..11].copy_from_slice(b"will_en");
+    spdt[52..66].copy_from_slice(b"PlayerSaveGame");
+    spdt[84..96].copy_from_slice(b"Maras_Blouse");
+    let mut npdt = vec![0u8; 56];
+    npdt[..3].copy_from_slice(b"rat");
+    npdt[40] = 9;
+    let splm = record(
+        *b"SPLM",
+        &[
+            sub(*b"NAME", &words(&[17])),
+            sub(*b"SPDT", &spdt),
+            sub(*b"NPDT", &npdt),
+            sub(*b"NAM0", &[0]),
+            sub(*b"XNAM", &[0]),
+        ]
+        .concat(),
+    );
+    let stolen = record(
+        *b"STLN",
+        &[
+            sub(*b"NAME", b"bucket\0"),
+            sub(*b"ONAM", b"caius\0"),
+            sub(*b"FNAM", b"Blades\0"),
+        ]
+        .concat(),
+    );
+    let mut gmdt = fixed("Seyda Neen", 64);
+    gmdt.extend_from_slice(&[0xAB; 32]);
+    let game = record(*b"GAME", &sub(*b"GMDT", &gmdt));
+    let map = record(
+        *b"FMAP",
+        &[sub(*b"MAPH", &words(&[512, 9])), sub(*b"MAPD", &[1; 12])].concat(),
+    );
+    let save = modeled(&[splm, stolen, game, map].concat());
+    let spell = &save.active_spells().unwrap().spells[0];
+    assert_eq!((spell.index, spell.id().as_deref()), (17, Some("will_en")));
+    assert_eq!(spell.source_item().as_deref(), Some("Maras_Blouse"));
+    assert_eq!(spell.affected().collect::<Vec<_>>(), [("rat".to_string(), 9)]);
+    let item = save.stolen_items().next().unwrap();
+    assert_eq!(item.owners, [Owner::Npc("caius".into()), Owner::Faction("Blades".into())]);
+    assert_eq!(save.game_state().unwrap().cell(), "Seyda Neen");
+    assert_eq!(save.map().unwrap().size, 512);
+}
+
 /// A real save, when `TES3_ESS_SAMPLE` names one.
 #[test]
 fn a_real_save_loads_and_round_trips() {
@@ -295,5 +480,12 @@ fn a_real_save_loads_and_round_trips() {
     }
     if let Some(player) = save.player() {
         eprintln!("flags {:?} bounty {}", player.player_flags(), player.bounty());
+    }
+    if let Some(player) = save.player_reference() {
+        eprintln!("at {:?} health {:?}", player.position_rotation(), player.health());
+    }
+    if let Some(changes) = save.player_changes() {
+        let worn: Vec<_> = changes.equipped_items().map(esp::save::InventoryItem::id).collect();
+        eprintln!("{} item stacks, equipped {worn:?}", changes.items.len());
     }
 }

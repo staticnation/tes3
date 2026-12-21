@@ -19,15 +19,57 @@ pub struct SaveCell {
     pub trailer: Vec<RawSubrecord>,
 }
 
+/// A `FRMR`.
+///
+/// Four bytes as in a plugin (the index in the low 24 bits, the master in the high 8), or, when
+/// the master's index is past 255, eight: the master index, then the reference's index.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FormRef {
+    /// The index in the save's master list of the file that made the reference.
+    pub master: u32,
+    /// The reference's index in that file.
+    pub index: u32,
+    /// Written as eight bytes.
+    pub wide: bool,
+}
+
+impl FormRef {
+    pub(crate) fn read(data: &[u8]) -> Option<Self> {
+        match data.len() {
+            4 => {
+                let packed = read_u32(data, 0)?;
+                Some(Self {
+                    master: packed >> 24,
+                    index: packed & 0x00FF_FFFF,
+                    wide: false,
+                })
+            }
+            8 => Some(Self {
+                master: read_u32(data, 0)?,
+                index: read_u32(data, 4)?,
+                wide: true,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_subrecord(self) -> RawSubrecord {
+        if self.wide || self.master > 0xFF || self.index > 0x00FF_FFFF {
+            RawSubrecord::new(*b"FRMR", [self.master.to_le_bytes(), self.index.to_le_bytes()].concat())
+        } else {
+            RawSubrecord::new(*b"FRMR", (self.master << 24 | self.index).to_le_bytes())
+        }
+    }
+}
+
 /// One reference of a [`SaveCell`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SaveReference {
     /// What comes before the `FRMR`: the `NAM0` count of temporary references, and an `MVRF`
     /// with the destination that follows it, whichever of them the reference has.
     pub prefix: Vec<RawSubrecord>,
-    /// The `FRMR` value: the reference's index in the low 24 bits, the index of the master that
-    /// made it in the high 8.
-    pub frmr: u32,
+    /// The `FRMR` value: which file made the reference, and its index there.
+    pub frmr: FormRef,
     /// The subrecords after the `FRMR`, in file order (`NAME` first, as in a plugin).
     pub subrecords: Vec<RawSubrecord>,
 }
@@ -36,7 +78,7 @@ fn get(subs: &[RawSubrecord], tag: [u8; 4]) -> Option<&RawSubrecord> {
     subs.iter().find(|s| s.tag == tag)
 }
 
-fn floats<const N: usize>(data: &[u8]) -> Option<[f32; N]> {
+pub(super) fn floats<const N: usize>(data: &[u8]) -> Option<[f32; N]> {
     if data.len() < N * 4 {
         return None;
     }
@@ -61,7 +103,7 @@ impl SaveCell {
         for sub in raw.subrecords().ok()? {
             match &sub.tag {
                 b"FRMR" => {
-                    let frmr = read_u32(&sub.data, 0).filter(|_| sub.data.len() == 4)?;
+                    let frmr = FormRef::read(&sub.data)?;
                     this.references.push(SaveReference {
                         prefix: std::mem::take(&mut prefix),
                         frmr,
@@ -94,7 +136,7 @@ impl SaveCell {
         let mut subs = self.preamble.clone();
         for reference in &self.references {
             subs.extend(reference.prefix.iter().cloned());
-            subs.push(RawSubrecord::new(*b"FRMR", reference.frmr.to_le_bytes()));
+            subs.push(reference.frmr.to_subrecord());
             subs.extend(reference.subrecords.iter().cloned());
         }
         subs.extend(self.trailer.iter().cloned());
@@ -128,12 +170,12 @@ impl SaveCell {
 impl SaveReference {
     /// The reference's index in the file that made it.
     pub const fn index(&self) -> u32 {
-        self.frmr & 0x00FF_FFFF
+        self.frmr.index
     }
 
     /// The index in the save's master list of the file that made it.
     pub const fn master_index(&self) -> u32 {
-        self.frmr >> 24
+        self.frmr.master
     }
 
     /// The first subrecord with `tag`.

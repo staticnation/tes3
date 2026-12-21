@@ -10,12 +10,16 @@ use crate::prelude::*;
 use bytes_io::encoding_rs::WINDOWS_1252;
 use std::path::Path;
 
+mod actors;
 mod cell;
 mod player;
 mod records;
+mod world;
+pub use actors::*;
 pub use cell::*;
 pub use player::*;
 pub use records::*;
+pub use world::*;
 
 /// A subrecord kept as its tag and bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,8 +93,8 @@ impl RawRecord {
 pub enum SaveRecord {
     /// The `TES3` record, with its save fields in [`Header::save`].
     Header(Header),
-    /// `GLOB`: a global variable's value, as in a plugin.
-    Global(GlobalVariable),
+    /// `GLOB`: a global variable's value.
+    Global(SaveGlobal),
     /// `JOUR`: the journal text.
     Journal(Journal),
     /// `QUES`: a quest's journal entries.
@@ -101,6 +105,22 @@ pub enum SaveRecord {
     Player(PlayerData),
     /// `CELL`: a cell's changes.
     Cell(SaveCell),
+    /// `REFR`, the player's reference: position and current statistics.
+    PlayerReference(PlayerReference),
+    /// `NPCC`: an NPC's changes.
+    Npc(ActorChanges),
+    /// `CREC`: a creature's changes.
+    Creature(ActorChanges),
+    /// `CNTC`: a container's contents.
+    Container(ActorChanges),
+    /// `SPLM`: the spells in effect.
+    ActiveSpells(ActiveSpells),
+    /// `STLN`: whom an item was stolen from.
+    Stolen(StolenItem),
+    /// `GAME`.
+    Game(GameState),
+    /// `FMAP`: the world map.
+    Map(SaveMap),
     Raw(RawRecord),
 }
 
@@ -114,6 +134,14 @@ impl SaveRecord {
             Self::KillList(_) => *b"KLST",
             Self::Player(_) => *b"PCDT",
             Self::Cell(_) => *b"CELL",
+            Self::PlayerReference(_) => *b"REFR",
+            Self::Npc(_) => *b"NPCC",
+            Self::Creature(_) => *b"CREC",
+            Self::Container(_) => *b"CNTC",
+            Self::ActiveSpells(_) => *b"SPLM",
+            Self::Stolen(_) => *b"STLN",
+            Self::Game(_) => *b"GAME",
+            Self::Map(_) => *b"FMAP",
             Self::Raw(raw) => raw.tag,
         }
     }
@@ -121,12 +149,18 @@ impl SaveRecord {
     fn to_bytes(&self) -> io::Result<Vec<u8>> {
         Ok(match self {
             Self::Header(header) => save_object(&TES3Object::Header(header.clone()))?,
-            Self::Global(global) => save_object(&TES3Object::GlobalVariable(global.clone()))?,
+            Self::Global(global) => global.to_record()?.to_bytes(),
             Self::Journal(journal) => journal.to_record()?.to_bytes(),
             Self::Quest(quest) => quest.to_record()?.to_bytes(),
             Self::KillList(kills) => kills.to_record()?.to_bytes(),
             Self::Player(player) => player.to_record().to_bytes(),
             Self::Cell(cell) => cell.to_record().to_bytes(),
+            Self::PlayerReference(player) => player.to_record().to_bytes(),
+            Self::Npc(actor) | Self::Creature(actor) | Self::Container(actor) => actor.to_record()?.to_bytes(),
+            Self::ActiveSpells(spells) => spells.to_record().to_bytes(),
+            Self::Stolen(stolen) => stolen.to_record()?.to_bytes(),
+            Self::Game(game) => game.to_record().to_bytes(),
+            Self::Map(map) => map.to_record().to_bytes(),
             Self::Raw(raw) => raw.to_bytes(),
         })
     }
@@ -183,7 +217,7 @@ impl SaveFile {
     }
 
     /// The save's global variables.
-    pub fn globals(&self) -> impl Iterator<Item = &GlobalVariable> {
+    pub fn globals(&self) -> impl Iterator<Item = &SaveGlobal> {
         self.records.iter().filter_map(|r| match r {
             SaveRecord::Global(g) => Some(g),
             _ => None,
@@ -191,7 +225,7 @@ impl SaveFile {
     }
 
     /// The global named `id` (ids compare without case).
-    pub fn global(&self, id: &str) -> Option<&GlobalVariable> {
+    pub fn global(&self, id: &str) -> Option<&SaveGlobal> {
         self.globals().find(|g| g.id.eq_ignore_ascii_case(id))
     }
 
@@ -224,6 +258,68 @@ impl SaveFile {
         })
     }
 
+    pub fn player_reference(&self) -> Option<&PlayerReference> {
+        self.records.iter().find_map(|r| match r {
+            SaveRecord::PlayerReference(p) => Some(p),
+            _ => None,
+        })
+    }
+
+    /// The NPCs with changes in the save; the player is `PlayerSaveGame`.
+    pub fn npcs(&self) -> impl Iterator<Item = &ActorChanges> {
+        self.records.iter().filter_map(|r| match r {
+            SaveRecord::Npc(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    /// The player's `NPCC`, which holds the inventory.
+    pub fn player_changes(&self) -> Option<&ActorChanges> {
+        self.npcs().find(|a| a.name.eq_ignore_ascii_case(PLAYER_ID))
+    }
+
+    pub fn creatures(&self) -> impl Iterator<Item = &ActorChanges> {
+        self.records.iter().filter_map(|r| match r {
+            SaveRecord::Creature(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    pub fn containers(&self) -> impl Iterator<Item = &ActorChanges> {
+        self.records.iter().filter_map(|r| match r {
+            SaveRecord::Container(a) => Some(a),
+            _ => None,
+        })
+    }
+
+    pub fn active_spells(&self) -> Option<&ActiveSpells> {
+        self.records.iter().find_map(|r| match r {
+            SaveRecord::ActiveSpells(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    pub fn stolen_items(&self) -> impl Iterator<Item = &StolenItem> {
+        self.records.iter().filter_map(|r| match r {
+            SaveRecord::Stolen(s) => Some(s),
+            _ => None,
+        })
+    }
+
+    pub fn game_state(&self) -> Option<&GameState> {
+        self.records.iter().find_map(|r| match r {
+            SaveRecord::Game(g) => Some(g),
+            _ => None,
+        })
+    }
+
+    pub fn map(&self) -> Option<&SaveMap> {
+        self.records.iter().find_map(|r| match r {
+            SaveRecord::Map(m) => Some(m),
+            _ => None,
+        })
+    }
+
     /// The records kept as bytes, with their tags.
     pub fn raw_records(&self) -> impl Iterator<Item = &RawRecord> {
         self.records.iter().filter_map(|r| match r {
@@ -242,15 +338,20 @@ fn classify(raw: RawRecord) -> SaveRecord {
             TES3Object::Header(h) => Some(SaveRecord::Header(h)),
             _ => None,
         }),
-        b"GLOB" => Reader::new(&bytes).load::<TES3Object>().ok().and_then(|o| match o {
-            TES3Object::GlobalVariable(g) => Some(SaveRecord::Global(g)),
-            _ => None,
-        }),
+        b"GLOB" => SaveGlobal::from_record(&raw).map(SaveRecord::Global),
         b"JOUR" => Journal::from_record(&raw).map(SaveRecord::Journal),
         b"QUES" => Quest::from_record(&raw).map(SaveRecord::Quest),
         b"KLST" => KillList::from_record(&raw).map(SaveRecord::KillList),
         b"CELL" => SaveCell::from_record(&raw).map(SaveRecord::Cell),
         b"PCDT" => PlayerData::from_record(&raw).map(SaveRecord::Player),
+        b"REFR" => PlayerReference::from_record(&raw).map(SaveRecord::PlayerReference),
+        b"NPCC" => ActorChanges::from_record(&raw).map(SaveRecord::Npc),
+        b"CREC" => ActorChanges::from_record(&raw).map(SaveRecord::Creature),
+        b"CNTC" => ActorChanges::from_record(&raw).map(SaveRecord::Container),
+        b"SPLM" => ActiveSpells::from_record(&raw).map(SaveRecord::ActiveSpells),
+        b"STLN" => StolenItem::from_record(&raw).map(SaveRecord::Stolen),
+        b"GAME" => GameState::from_record(&raw).map(SaveRecord::Game),
+        b"FMAP" => SaveMap::from_record(&raw).map(SaveRecord::Map),
         _ => None,
     };
     match modeled {

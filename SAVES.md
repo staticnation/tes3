@@ -8,11 +8,10 @@ and `to_bytes()` returns the file. A modeled record whose bytes do not come back
 model exactly is kept raw too (the reader checks each one).
 
 All facts here are format facts, written in our own words. Sources: UESP's
-"Morrowind Mod:File Format" notes (`[ESS]` tags; the page could not be fetched while writing
-this, so the coordinator's description was used), Dave Humphrey's `mw_esm.txt` (read), the
-Enchanted Editor template `ESTemplate.ini` in Wrye Mash's repository (read for tags, sizes and
-layouts only), and Morrowind.exe in Ghidra (the player record's writer, `FUN_00566770`).
-No OpenMW or MWSE code was read or used.
+"Morrowind Mod:File Format" notes, Dave Humphrey's `mw_esm.txt`, the Enchanted Editor template
+`ESTemplate.ini` in Wrye Mash's repository (read for tags, sizes and layouts only), Morrowind.exe
+in Ghidra (the player record's writer, `FUN_00566770`), and three saves from the game (9978, 892
+and 4877 records; not in the repository). No OpenMW or MWSE code was read or used.
 
 ## Header (`TES3`)
 
@@ -28,7 +27,7 @@ Disagreement: the template names the first three floats current health, maximum 
 the hour, and the last float the day; Humphrey lists the six leading floats and the last one as
 unknown. `SaveGameData` uses the template's names for the first three (`current_health`,
 `maximum_health`, `game_hour`), keeps the next three as `unknown_floats`, and calls the last
-`day`; none of them has been checked against a real save here. The days passed are also in the
+`day`. The health values match the player's `ACDT` in the three saves; the hour and day have not been checked. The days passed are also in the
 `DaysPassed` global.
 
 ## Player (`PCDT`)
@@ -50,38 +49,67 @@ Flag word bits the writer sets (from player fields): 0x1, 0x4, 0x10, 0x20, 0x40,
 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000. Only 0x400 has a name here.
 
 `CNAM` as the bounty is read as the writer shows it (an int from the "bounty" property); the
-record layout of `PNAM` beyond the flag word is not confirmed against a real save.
+layout of `PNAM` beyond the flag word is not decoded.
 
 ## Globals, journal, quests, kills, cells
 
 | Record | Read as | Source |
 |---|---|---|
-| `GLOB` | the plugin's `GlobalVariable` (`NAME`, `FNAM`, `FLTV`) | both documents; same layout as a plugin |
-| `JOUR` | exactly one `NAME`: the whole journal text (HTML) | Humphrey, template |
-| `QUES` | a `NAME` (quest id) then one `DATA` (an info id) per entry | template; Humphrey ("possibly") |
-| `KLST` | `KNAM` (creature or NPC id) + `CNAM` (4 bytes: count) pairs; other subrecords before the first pair or after the last are kept as they are (the template lists an `INTV` for the kill list) | both |
-| `CELL` | the cell's `NAME`/`DATA`/... preamble, then references: an optional `NAM0`, `MVRF` and destination, a `FRMR`, and the subrecords after it | template (cell and `REFR` lists), plugin layout |
+| `GLOB` | `SaveGlobal`: `NAME`, `FNAM` (`s`, `l`, `f`), `FLTV`. The value is stored as a float for all three types, and many `short` globals hold bits that are no whole number (text left in memory), so the four bytes are kept | saves |
+| `JOUR` | one `NAME`: the journal (HTML) in a buffer, text, NUL, zeros. The bytes after the text are kept | saves |
+| `QUES` | a `NAME` (quest id) then one `DATA` (an info id) per entry | template, saves |
+| `KLST` | `KNAM` (id) + `CNAM` (count) pairs; other subrecords before or after them are kept (the saves end it with a 4-byte `INTV` or `VTNI`) | template, saves |
+| `CELL` | the cell's preamble, then references: an optional `NAM0`, `MVRF` and destination, a `FRMR`, and the subrecords after it | template, saves |
 
-A record in any other shape stays raw; none of `JOUR`, `QUES`, `KLST` has been checked against a real
-save (there was none), so the check that a modeled record writes back to the same bytes is what
-protects a wrong guess. A save-only subrecord inside a reference (`ACDT`, `ACSC`, `ACSL`, `CHRD`,
-`CSTN`, `CSHN`, `FGTN`, `ANIS`, `WNAM`, `XHLT`, `XIDX`, ...) is kept as bytes; so is the `MVRF`
-destination (the template lists `MPCD`/`MPNT` map-note subrecords of `CELL` as well). The reference
-methods read `NAME` (base id), `DATA` (position and rotation), `XSCL`, `DELE`, and the `FRMR`
-packing (index in the low 24 bits, master in the high 8; same as a plugin).
+A `FRMR` is four bytes as in a plugin (index in the low 24 bits, master in the high 8) or, for a
+master index past 255, eight: the master index, then the reference's index (saves: a load order
+of 531 masters; the eight-byte ones have masters 257 to 526). Subrecords of a reference other than
+`NAME`, `DATA`, `XSCL`, `DELE` are kept as bytes.
+
+## The player's reference (`REFR`)
+
+One record: `FRMR`, `NAME` (`PlayerSaveGame`), `STPR`, `ACDT`, `ACSC`, `ACSL`, `CHRD`, `ND3D`,
+`DATA` and a few others. `PlayerReference` reads:
+
+| From | Read as |
+|---|---|
+| `DATA` | position and rotation (the same position is at `SNAM` +12) |
+| `ACDT` +40, +48, +56 | health, magicka, fatigue: current then maximum, floats (health matches the header) |
+| `ACDT` +72 | carried weight and capacity (capacity is five times strength) |
+| `ACDT` +80 | the eight attributes, current then base floats |
+| `CHRD` | 27 skills, current then base ints, block first |
+
+There is no cell here: the cell's name is in the header's `GMDT` and in `GAME`.
+
+## Actors and containers (`NPCC`, `CREC`, `CNTC`)
+
+`ActorChanges`: `NAME` (base id; `PlayerSaveGame` for the player), then `NPDT` (8 bytes, not
+decoded) or `INDX` (instance number), then `XSCL` and AI packages, then the inventory: an `NPCO`
+(count, 32-byte id) per stack, each followed by the data of particular items (`XIDX`, `SCRI`,
+`SLCS`, `SLSD`, `SLFD`, `XCHG` charge, `XHLT` health, `XSOL` soul). Negative counts are a
+merchant's restocking stock. After the items, `WIDX` (item index, data group or -1) lists what is
+equipped; this reading comes from the saves (every index is in range and names wearable items).
+
+## Spells, stolen items, game, map
+
+| Record | Read as | Source |
+|---|---|---|
+| `SPLM` | per spell: `NAME` (number), `SPDT` (160: id at +4, caster at +52, source item at +84), then `NPDT` (56: who at +0, magnitude at +40) and `NAM0` per effect, `XNAM` | template, saves |
+| `STLN` | `NAME` (item), then `ONAM` (owner) or `FNAM` (faction) | template, saves |
+| `GAME` | one `GMDT` (96): the cell name in the first 64 bytes, the rest not decoded | template, saves |
+| `FMAP` | `MAPH` (512, 9) and `MAPD` (786,432 bytes of pixels, kept as bytes) | Humphrey, saves |
+
+A record in a shape other than these stays raw, and a modeled record that would not write back to
+the same bytes is kept raw.
 
 ## Not modeled
 
-`NPCC`, `CREC`, `CNTC` (changed actors, creatures, containers), `FMAP` (the map), `SPLM`, `STLN`,
-`PROJ`, `GAME`, `SCPT` (script locals), `SLCS`/`SLCD`, `LEVC`/`LEVI` changes, the custom records a
-save carries (spells, enchantments, alchemy, with their numeric ids), and everything else: kept
-as bytes. The player's `PNAM` beyond the flag word, `SNAM`, `KNAM` and the other `PCDT`
-subrecords are bytes too.
+`PROJ`, `SCPT` (script locals), `LEVC`/`LEVI` changes, changed base records (`NPC_`, `CREA`,
+`DIAL`, `INFO`, `REGN`, ...), the custom records a save carries (spells, enchantments, alchemy),
+and everything else: kept as bytes. The player's `PNAM` beyond the flag word, `SNAM`, `KNAM` and
+the other `PCDT` subrecords are bytes too.
 
 ## Test data
 
-No Morrowind `.ess` was on the device (the Morrowind folder was not mounted; the saves folder
-holds OpenMW `.omwsave` files). `libs/esp/tests/save.rs` uses synthetic bytes, and a test gated
-by `TES3_ESS_SAMPLE=path` runs on a real save when one is available. tes3cmd-rs's
-`tests/data/all_records.ess` is a synthetic file (one of every record type) and loads and
-round-trips.
+`libs/esp/tests/save.rs` uses synthetic bytes. A test gated by `TES3_ESS_SAMPLE=path` runs on a
+real save and prints, per record tag, how many there are and how many stayed raw.
